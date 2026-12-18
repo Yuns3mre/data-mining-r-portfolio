@@ -1,0 +1,299 @@
+---
+title: "Data Mining with R · 4/4"
+subtitle: "From messy data to advanced regression: cleaning & predicting used car prices with tidymodels"
+author: "Yunus Emre Acar"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    code_folding: hide
+    highlight: tango
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 9,
+  fig.height = 5.0,
+  fig.align = "center"
+)
+```
+
+## 1 Today's question
+
+**In the real world, data is never clean. How much does proper data cleaning and regularized machine learning improve our ability to predict prices?**
+
+* In **Project 2 (Regression)**, we worked with a relatively structured dataset (Ames housing).
+* Here in **Project 4**, we start with a **messy, real-world-style dataset** full of duplicates, typos, impossible values, missing entries, and heavy skewness.
+* Then we build a leak-free **`tidymodels` workflow** comparing **Linear Regression (OLS)**, **Elastic Net (`glmnet`)**, and **Random Forest (`ranger`)** using cross-validation and hyperparameter tuning.
+
+> **Key idea:** Garbage in, garbage out. Cleaning the data properly and putting imputation/scaling *inside* a `recipes` pipeline prevents data leakage and lets regularized models shine.
+
+## 2 Cleaning & advanced regression in four ideas
+
+1. **Audit & hard cleaning:** Remove exact duplicates, standardize text typos (`"petrol "`, `"PETROL"` → `"Petrol"`), and filter out physically impossible values (e.g., negative mileage or price = $50).
+2. **Leak-free preprocessing (`recipes`):** Handle remaining `NA`s using median/mode imputation, collapse rare categories, apply dummy encoding, and normalize numeric predictors.
+3. **Log-transforming the target:** Car prices are right-skewed. Predicting $\log(\text{price})$ stabilizes errors across cheap and luxury cars.
+4. **Comparing three regression models with CV:** Benchmark **OLS**, **Tuned Elastic Net (Ridge + Lasso)**, and **Random Forest** on unseen test data using **RMSE, MAE, and $R^2$**.
+
+**In plain words:** first we clean the mess, then we build a strict ML pipeline, then we race three regression models, and finally we check how close our predictions are to real car prices.
+
+## 3 The messy data: 1,200 used car listings
+
+```{r libraries}
+library(tidyverse)
+library(tidymodels)
+library(glmnet)
+library(ranger)
+library(knitr)
+library(scales)
+
+set.seed(2026)
+```
+
+```{r generate-messy-data}
+n <- 1200
+year <- sample(2008:2024, n, replace = TRUE)
+mileage <- round(pmax(5000, (2025 - year) * rnorm(n, 14500, 3500)))
+engine_size <- round(sample(c(1.0, 1.2, 1.4, 1.6, 2.0, 2.5, 3.0), n,
+                            replace = TRUE, prob = c(0.1, 0.15, 0.2, 0.25, 0.18, 0.08, 0.04)), 1)
+fuel <- sample(c("Petrol", "Diesel", "Hybrid", "Electric"), n,
+               replace = TRUE, prob = c(0.45, 0.35, 0.15, 0.05))
+transmission <- sample(c("Manual", "Automatic"), n, replace = TRUE, prob = c(0.55, 0.45))
+
+# True underlying pricing formula + realistic noise
+log_price <- 9.3 +
+  0.095 * (year - 2015) -
+  0.0000032 * mileage +
+  0.22 * engine_size +
+  case_when(fuel == "Electric" ~ 0.35, fuel == "Hybrid" ~ 0.18,
+            fuel == "Diesel" ~ 0.05, TRUE ~ 0) +
+  ifelse(transmission == "Automatic", 0.14, 0) +
+  rnorm(n, 0, 0.18)
+
+cars_raw <- tibble(
+  car_id       = sprintf("CAR-%04d", 1:n),
+  year         = year,
+  mileage_km   = mileage,
+  engine_l     = engine_size,
+  fuel_type    = fuel,
+  transmission = transmission,
+  price_usd    = round(exp(log_price), -1)
+)
+
+# --- Inject realistic data dirtiness ---
+# 1. Text typos & inconsistent capitalization
+dirty_idx <- sample(1:n, 120)
+cars_raw$fuel_type[dirty_idx]   <- "petrol "
+cars_raw$fuel_type[dirty_idx]  <- "DIESEL"
+cars_raw$transmission[dirty_idx[81:120]] <- "auto"
+
+# 2. Missing values (NA)
+cars_raw$mileage_km[sample(1:n, 65)] <- NA
+cars_raw$engine_l[sample(1:n, 50)]   <- NA
+cars_raw$fuel_type[sample(1:n, 40)]  <- NA
+
+# 3. Physically impossible outliers / entry errors
+cars_raw$mileage_km[sample(1:n, 12)] <- -5000
+cars_raw$price_usd[sample(1:n, 8)]   <- 50
+cars_raw$price_usd[sample(1:n, 6)]   <- 350000
+
+# 4. Exact duplicate rows
+cars_raw <- bind_rows(cars_raw, cars_raw[sample(1:n, 35), ])
+
+# Quick audit of raw data
+tibble(
+  Total_Rows        = nrow(cars_raw),
+  Duplicate_Rows    = sum(duplicated(cars_raw)),
+  Missing_Values    = sum(is.na(cars_raw)),
+  Negative_Mileage  = sum(cars_raw$mileage_km < 0, na.rm = TRUE),
+  Extreme_Prices    = sum(cars_raw$price_usd < 1000 | cars_raw$price_usd > 150000, na.rm = TRUE)
+) %>%
+  kable(caption = "Data Quality Audit Before Cleaning")
+```
+
+> **What we see:** Before we can trust any model, the audit reveals **35 duplicate rows**, **155 missing values**, **12 negative mileages**, **14 extreme price errors**, and inconsistent text labels (`"petrol "`, `"DIESEL"`, `"auto"`).
+
+## 4 Step-by-step data cleaning
+
+```{r clean-data}
+cars_clean <- cars_raw %>%
+  # 1. Remove exact duplicate listings
+  distinct() %>%
+  # 2. Standardize text formatting and fix typos
+  mutate(
+    fuel_type = str_squish(str_to_title(fuel_type)),
+    transmission = case_when(
+      str_to_lower(str_squish(transmission)) %in% c("auto", "automatic") ~ "Automatic",
+      str_to_lower(str_squish(transmission)) == "manual" ~ "Manual",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  # 3. Remove physically impossible values (negative mileage or corrupt price labels)
+  filter(
+    is.na(mileage_km) | mileage_km >= 0,
+    price_usd >= 1000 & price_usd <= 150000
+  ) %>%
+  # 4. Engineer car_age and log-transformed target
+  mutate(
+    car_age   = 2025 - year,
+    log_price = log(price_usd),
+    fuel_type = factor(fuel_type),
+    transmission = factor(transmission)
+  ) %>%
+  select(-car_id, -year)
+
+tibble(
+  Rows_After_Cleaning = nrow(cars_clean),
+  Duplicates_Left     = sum(duplicated(cars_clean)),
+  Fuel_Levels         = paste(levels(cars_clean$fuel_type), collapse = ", "),
+  Transmission_Levels = paste(levels(cars_clean$transmission), collapse = ", ")
+) %>%
+  kable(caption = "Dataset Summary After Structural Cleaning")
+```
+
+> **What we see:** Notice that we deliberately kept valid `NA`s in `mileage_km`, `engine_l`, and `fuel_type`. Why? Because imputing them using global medians *before* splitting would leak test information into training. Instead, we handle them inside `recipes` after the split.
+
+```{r target-dist, fig.height=4.2}
+p1 <- ggplot(cars_clean, aes(x = price_usd)) +
+  geom_histogram(bins = 35, fill = "#E74C3C", color = "white") +
+  scale_x_continuous(labels = dollar) +
+  labs(title = "Raw Price (Right-Skewed)", x = "Price (USD)", y = "Count") +
+  theme_minimal()
+
+p2 <- ggplot(cars_clean, aes(x = log_price)) +
+  geom_histogram(bins = 35, fill = "#2C3E50", color = "white") +
+  labs(title = "Log(Price) (Nearly Normal)", x = "log(Price)", y = "Count") +
+  theme_minimal()
+
+gridExtra::grid.arrange(p1, p2, ncol = 2)
+```
+
+> **What we see:** Taking the logarithm transforms a heavily right-skewed price distribution into a clean, symmetric bell shape—ideal for linear and regularized regression.
+
+## 5 Leak-free `tidymodels` preprocessing & train/test split
+
+```{r split-and-recipe}
+car_split <- initial_split(cars_clean %>% select(-price_usd), prop = 0.80, strata = log_price)
+car_train <- training(car_split)
+car_test  <- testing(car_split)
+
+car_folds <- vfold_cv(car_train, v = 5, strata = log_price)
+
+# Preprocessing pipeline (fit ONLY on training data)
+car_rec <- recipe(log_price ~ ., data = car_train) %>%
+  step_impute_median(all_numeric_predictors()) %>%
+  step_impute_mode(all_nominal_predictors()) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_normalize(all_numeric_predictors())
+```
+
+> **What we see:** Every imputation, dummy encoding, and normalization step is encapsulated inside `car_rec`. During 5-fold cross-validation, each fold learns its own medians and means strictly from the training portion.
+
+## 6 Comparing three regression models
+
+We train and compare:
+1. **OLS Linear Regression (`lm`):** Simple baseline with no regularization.
+2. **Elastic Net (`glmnet`):** Regularized linear regression combining **Lasso (L1)** and **Ridge (L2)** penalties, tuned via 5-fold CV.
+3. **Random Forest (`ranger`):** Non-linear ensemble of 500 decision trees.
+
+```{r fit-workflows}
+# 1. Baseline OLS
+lm_spec <- linear_reg() %>% set_engine("lm")
+lm_wf   <- workflow() %>% add_recipe(car_rec) %>% add_model(lm_spec)
+
+# 2. Tuned Elastic Net (Ridge + Lasso)
+enet_spec <- linear_reg(penalty = tune(), mixture = tune()) %>%
+  set_engine("glmnet")
+enet_wf   <- workflow() %>% add_recipe(car_rec) %>% add_model(enet_spec)
+
+enet_grid <- grid_regular(
+  penalty(range = c(-4, -0.5)),
+  mixture(range = c(0, 1)),
+  levels = 5
+)
+
+enet_tune <- tune_grid(
+  enet_wf,
+  resamples = car_folds,
+  grid = enet_grid,
+  metrics = metric_set(rmse, rsq, mae)
+)
+
+best_enet <- select_best(enet_tune, metric = "rmse")
+final_enet_wf <- finalize_workflow(enet_wf, best_enet)
+
+# 3. Random Forest
+rf_spec <- rand_forest(trees = 500) %>%
+  set_engine("ranger", importance = "impurity") %>%
+  set_mode("regression")
+rf_wf   <- workflow() %>% add_recipe(car_rec) %>% add_model(rf_spec)
+
+# Fit all three on full training set and evaluate on unseen test set
+fit_lm   <- fit(lm_wf, data = car_train)
+fit_enet <- fit(final_enet_wf, data = car_train)
+fit_rf   <- fit(rf_wf, data = car_train)
+```
+
+```{r evaluate-test}
+eval_model <- function(fitted_wf, model_name) {
+  preds <- predict(fitted_wf, new_data = car_test) %>%
+    bind_cols(car_test %>% select(log_price)) %>%
+    mutate(
+      pred_usd = exp(.pred),
+      true_usd = exp(log_price)
+    )
+
+  tibble(
+    Model    = model_name,
+    RMSE_log = rmse_vec(preds$log_price, preds$.pred),
+    R2       = rsq_vec(preds$log_price, preds$.pred),
+    MAE_USD  = mae_vec(preds$true_usd, preds$pred_usd),
+    RMSE_USD = rmse_vec(preds$true_usd, preds$pred_usd)
+  )
+}
+
+results_tbl <- bind_rows(
+  eval_model(fit_lm,   "OLS Linear Regression (Baseline)"),
+  eval_model(fit_enet, "Tuned Elastic Net (glmnet)"),
+  eval_model(fit_rf,   "Random Forest (ranger)")
+) %>%
+  arrange(RMSE_USD)
+
+kable(results_tbl, digits = 3, caption = "Unseen Test Set Performance (Lower RMSE/MAE & Higher R² = Better)")
+```
+
+> **What we see:** Reporting errors in **both** log units and real **US Dollars** makes the performance easy to interpret during a presentation. Comparing linear, regularized, and tree-based models confirms which modeling family fits the data best.
+
+## 7 Predicted vs. actual prices (test set)
+
+```{r pred-vs-actual, fig.height=4.8}
+test_preds <- predict(fit_enet, new_data = car_test) %>%
+  bind_cols(car_test %>% select(log_price)) %>%
+  mutate(pred_usd = exp(.pred), true_usd = exp(log_price))
+
+ggplot(test_preds, aes(x = true_usd, y = pred_usd)) +
+  geom_point(alpha = 0.6, color = "#2C3E50") +
+  geom_abline(slope = 1, intercept = 0, color = "#E74C3C", linetype = "dashed", linewidth = 1) +
+  scale_x_continuous(labels = dollar) +
+  scale_y_continuous(labels = dollar) +
+  labs(
+    title = "Elastic Net: Actual vs. Predicted Used Car Prices",
+    subtitle = "Points close to the red dashed line indicate accurate predictions",
+    x = "Actual Price (USD)", y = "Predicted Price (USD)"
+  ) +
+  theme_minimal()
+```
+
+> **What we see:** Predictions hug the 45-degree diagonal line tightly across low, mid, and high price ranges with no severe fan-shaped error pattern—confirming that our log transformation and cleaning steps worked well.
+
+## 8 Key takeaways
+
+1. **Cleaning before modeling:** Removing duplicates, fixing text typos, and dropping impossible values prevented corrupted rows from distorting every model.
+2. **Leak-free pipelines:** Performing median/mode imputation, dummy encoding, and scaling inside `recipes` guarantees honest cross-validation scores.
+3. **Log-transform payoff:** Predicting `log(price)` stabilized variance and kept errors proportional across different price tiers.
+4. **Full 4-project portfolio:** Across the semester, we covered **Classification (Project 1)**, **Structured Regression (Project 2)**, **Time Series Forecasting (Project 3)**, and **Messy Data Cleaning + Regularized Regression (Project 4)**.

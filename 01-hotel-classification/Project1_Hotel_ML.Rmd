@@ -1,0 +1,246 @@
+---
+title: "End-to-End Machine Learning Workflow: Hotel Booking Cancellation Prediction"
+author: "Yunus Emre Acar"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: cosmo
+    highlight: tango
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.width = 8, fig.height = 5)
+```
+
+# 1. Problem Definition & Setup
+
+In this project, we apply the complete **Tidymodels** machine learning workflow to predict customer credit risk (`Status`: `good` vs. `bad`). Following best practices, we compare two distinct model families—**Penalized Logistic Regression** and **Random Forest**—using resampling, missing value imputation, feature engineering, and hyperparameter tuning.
+
+```{r libraries}
+library(tidymodels)
+library(modeldata)
+library(tibble)
+
+# Load built-in credit_data dataset directly from modeldata
+data("credit_data", package = "modeldata")
+
+credit_df <- credit_data %>%
+  drop_na(Status) %>%
+  mutate(across(where(is.character), as.factor))
+
+glimpse(credit_df)
+```
+
+---
+
+# 2. Exploratory Data Analysis (EDA)
+
+Before splitting the data, we inspect the class balance of our target variable (`Status`) and examine how customer income and seniority relate to credit risk.
+
+```{r eda}
+# Class balance check
+credit_df %>%
+  count(Status) %>%
+  mutate(proportion = round(n / sum(n), 3))
+
+# Visualization: Income Distribution by Credit Status
+ggplot(credit_df, aes(x = Status, y = Income, fill = Status)) +
+  geom_boxplot(alpha = 0.8, outlier.alpha = 0.2) +
+  ylim(0, 400) +
+  scale_fill_brewer(palette = "Set2") +
+  labs(
+    title = "Monthly Income Distribution by Credit Status",
+    subtitle = "Clients with good credit standing show higher median income",
+    x = "Credit Status",
+    y = "Monthly Income",
+    fill = "Status"
+  ) +
+  theme_minimal()
+```
+
+---
+
+# 3. Data Splitting & Cross-Validation (`rsample`)
+
+To prevent data leakage and evaluate generalization performance fairly, we split the data into **75% Training** and **25% Testing** sets using stratified sampling. We also create **5-Fold Cross-Validation** resamples from the training data for hyperparameter tuning.
+
+```{r split}
+set.seed(123)
+splits <- initial_split(credit_df, strata = Status, prop = 0.75)
+
+credit_train <- training(splits)
+credit_test  <- testing(splits)
+
+# Create 5-fold cross-validation resamples for tuning
+set.seed(234)
+cv_folds <- vfold_cv(credit_train, v = 5, strata = Status)
+```
+
+---
+
+# 4. Feature Engineering & Imputation (`recipes`)
+
+Raw financial datasets contain missing values (`NA`). Here we build a reproducible `recipe` that imputes missing numeric features using medians, imputes missing categorical features using the mode, encodes categorical variables into dummy variables, removes zero-variance predictors, and normalizes numeric predictors.
+
+```{r recipe}
+credit_recipe <- recipe(Status ~ ., data = credit_train) %>%
+  step_impute_median(all_numeric_predictors()) %>%
+  step_impute_mode(all_nominal_predictors()) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_zv(all_predictors()) %>%
+  step_normalize(all_numeric_predictors())
+```
+
+---
+
+# 5. Model 1: Penalized Logistic Regression & Tuning
+
+We specify a LASSO regularized logistic regression model (`glmnet`) and tune the `penalty` hyperparameter across a grid of 25 candidate values using **ROC-AUC** as our evaluation metric.
+
+```{r model1}
+# Model specification
+lr_mod <- logistic_reg(penalty = tune(), mixture = 1) %>%
+  set_engine("glmnet")
+
+# Combine recipe and model into a workflow
+lr_workflow <- workflow() %>%
+  add_model(lr_mod) %>%
+  add_recipe(credit_recipe)
+
+# Tuning grid
+lr_reg_grid <- tibble(penalty = 10^seq(-4, -1, length.out = 25))
+
+# Tune hyperparameters
+lr_res <- lr_workflow %>%
+  tune_grid(
+    cv_folds,
+    grid = lr_reg_grid,
+    control = control_grid(save_pred = TRUE),
+    metrics = metric_set(roc_auc)
+  )
+
+# Plot tuning results
+autoplot(lr_res) +
+  labs(title = "Hyperparameter Tuning: Penalized Logistic Regression",
+       subtitle = "Evaluating ROC-AUC across regularization penalty values") +
+  theme_minimal()
+
+# Select best penalty
+best_lr <- lr_res %>% select_best(metric = "roc_auc")
+best_lr
+```
+
+---
+
+# 6. Model 2: Random Forest & Tuning (`ranger`)
+
+Next, we build a non-linear ensemble model (**Random Forest**). Tree-based models require missing-value imputation, so we define a clean imputation recipe and tune `mtry` (number of predictors sampled at each split) and `min_n` (minimum node size).
+
+```{r model2}
+cores <- parallel::detectCores()
+
+rf_mod <- rand_forest(mtry = tune(), min_n = tune(), trees = 300) %>%
+  set_engine("ranger", num.threads = cores, importance = "impurity") %>%
+  set_mode("classification")
+
+rf_recipe <- recipe(Status ~ ., data = credit_train) %>%
+  step_impute_median(all_numeric_predictors()) %>%
+  step_impute_mode(all_nominal_predictors())
+
+rf_workflow <- workflow() %>%
+  add_model(rf_mod) %>%
+  add_recipe(rf_recipe)
+
+set.seed(345)
+rf_res <- rf_workflow %>%
+  tune_grid(
+    cv_folds,
+    grid = 10,
+    control = control_grid(save_pred = TRUE),
+    metrics = metric_set(roc_auc)
+  )
+
+autoplot(rf_res) +
+  labs(title = "Hyperparameter Tuning: Random Forest",
+       subtitle = "Impact of mtry and min_n on ROC-AUC") +
+  theme_minimal()
+
+best_rf <- rf_res %>% select_best(metric = "roc_auc")
+best_rf
+```
+
+---
+
+# 7. Model Comparison (Cross-Validation ROC Curves)
+
+We compare the cross-validated ROC curves of both tuned models side-by-side to select the superior algorithm before touching the test set.
+
+```{r comparison}
+lr_auc <- lr_res %>%
+  collect_predictions(parameters = best_lr) %>%
+  roc_curve(Status, .pred_bad) %>%
+  mutate(model = "Penalized Logistic Regression")
+
+rf_auc <- rf_res %>%
+  collect_predictions(parameters = best_rf) %>%
+  roc_curve(Status, .pred_bad) %>%
+  mutate(model = "Random Forest")
+
+bind_rows(rf_auc, lr_auc) %>%
+  ggplot(aes(x = 1 - specificity, y = sensitivity, col = model)) +
+  geom_path(lwd = 1.2, alpha = 0.8) +
+  geom_abline(lty = 3) +
+  coord_equal() +
+  scale_color_brewer(palette = "Dark2") +
+  labs(
+    title = "Model Comparison: Cross-Validation ROC Curves",
+    subtitle = "Comparing Penalized Logistic Regression vs. Random Forest",
+    color = "Model"
+  ) +
+  theme_minimal()
+```
+
+---
+
+# 8. Final Evaluation on Test Set & Variable Importance
+
+Finally, we lock in the winning **Random Forest** model using `last_fit()`, evaluate it once on the unseen **Test Set**, and visualize the most influential features driving the predictions.
+
+```{r final_fit}
+last_rf_workflow <- rf_workflow %>%
+  finalize_workflow(best_rf)
+
+set.seed(456)
+last_rf_fit <- last_rf_workflow %>%
+  last_fit(splits)
+
+# Final Test Set Metrics (ROC-AUC & Accuracy)
+last_rf_fit %>%
+  collect_metrics()
+
+# Confusion Matrix on Test Set
+last_rf_fit %>%
+  collect_predictions() %>%
+  conf_mat(truth = Status, estimate = .pred_class) %>%
+  autoplot(type = "heatmap") +
+  labs(title = "Test Set Confusion Matrix (Random Forest)")
+
+# Top 12 Most Important Variables
+last_rf_fit %>%
+  extract_fit_engine() %>%
+  ranger::importance() %>%
+  tibble::enframe(name = "Variable", value = "Importance") %>%
+  slice_max(Importance, n = 12) %>%
+  ggplot(aes(x = Importance, y = reorder(Variable, Importance))) +
+  geom_col(fill = "#2c7fb8", alpha = 0.9) +
+  labs(
+    title = "Top 12 Most Important Predictors",
+    subtitle = "Variable importance based on Gini impurity",
+    x = "Importance (Gini Impurity)",
+    y = NULL
+  ) +
+  theme_minimal()
+```

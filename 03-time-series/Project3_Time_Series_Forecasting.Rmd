@@ -1,0 +1,196 @@
+---
+title: "Project3_Time_Series_Forecasting"
+subtitle: "Time series forecasting: can R predict future airline passengers from past patterns?"
+author: "Yunus Emre Acar"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    code_folding: hide
+    highlight: tango
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 9,
+  fig.height = 5.0,
+  fig.align = "center"
+)
+```
+
+## 1 Today's question
+
+**Can a computer learn the rhythm of past observations—trend and seasonality—to forecast the future accurately?**
+
+* In **Project 1 (Classification)** and **Project 2 (Regression)**, row order did not matter.
+* In **time series analysis**, order is everything: today's value depends on yesterday, last month, and the same month last year.
+* This is called **time series forecasting**: separating signal (trend + seasonality) from noise to predict unseen future periods.
+
+> **Key idea:** We never evaluate a time series model on random splits. We always train on the **past** and test on the **future** so there is no data leakage.
+
+## 2 Time series forecasting in four ideas
+
+1. **Decomposition (STL):** Splitting a series into **trend**, **seasonality**, and **remainder (noise)**.
+2. **Stationarity & variance stabilization:** Checking whether the mean and variance stay constant over time (using log-transform and the ADF test).
+3. **Chronological train/test split:** Holding out the final 24 months (1959–1960) as an unseen future test set.
+4. **Comparing models:** Benchmarking a simple baseline (**Seasonal Naive**) against **ETS (Exponential Smoothing)** and **SARIMA (`auto.arima`)** using **RMSE, MAE, and MAPE**.
+
+**In plain words:** first we inspect the pattern over time, then we split past vs. future, then we race three forecasting models, and finally we check whether the winner's errors look like pure random noise.
+
+## 3 The data: monthly international airline passengers (1949–1960)
+
+```{r libraries}
+library(tidyverse)
+library(forecast)
+library(tseries)
+library(knitr)
+library(scales)
+
+set.seed(2026)
+```
+
+```{r load-data}
+data("AirPassengers")
+ap <- AirPassengers
+
+# Convert to a tidy tibble for inspection
+ap_df <- tibble(
+  date = seq.Date(from = as.Date("1949-01-01"),
+                  to   = as.Date("1960-12-01"),
+                  by   = "month"),
+  passengers = as.numeric(ap)
+)
+
+head(ap_df, 8) %>% kable(caption = "First 8 Monthly Observations")
+```
+
+```{r plot-raw}
+ggplot(ap_df, aes(x = date, y = passengers)) +
+  geom_line(color = "#2C3E50", linewidth = 0.9) +
+  geom_smooth(method = "loess", se = FALSE, color = "#E74C3C", linetype = "dashed") +
+  labs(
+    title = "Monthly International Airline Passengers (1949–1960)",
+    subtitle = "Strong upward trend with growing seasonal swings",
+    x = "Year", y = "Passengers (in thousands)"
+  ) +
+  theme_minimal()
+```
+
+> **What we see:** Air travel grew steadily from around **112k** passengers in January 1949 to over **622k** in July 1960. Notice also that the **summer peaks grow taller** as the trend rises—this is called **multiplicative seasonality**, meaning a **log transformation** will help stabilize the variance.
+
+## 4 Decomposition & stationarity check
+
+```{r stl-decomp, fig.height=6}
+# Log-transform converts multiplicative seasonality into additive seasonality
+ap_log <- log(ap)
+
+stl_fit <- stl(ap_log, s.window = "periodic")
+autoplot(stl_fit) +
+  labs(title = "STL Decomposition of Log(AirPassengers)") +
+  theme_minimal()
+```
+
+> **What we see:** After taking the logarithm, the series splits cleanly into three parts: a smooth upward **trend**, a repeating 12-month **seasonal cycle** (peaks every July/August, troughs every November), and a small **remainder** around zero.
+
+```{r adf-test}
+adf_raw  <- adf.test(ap_log)
+adf_diff <- adf.test(diff(ap_log, lag = 12))
+
+tibble(
+  Series = c("log(AirPassengers)", "Seasonally differenced log(AirPassengers)"),
+  ADF_Statistic = c(adf_raw$statistic, adf_diff$statistic),
+  p_value = c(adf_raw$p.value, adf_diff$p.value),
+  Stationary_at_5pct = ifelse(c(adf_raw$p.value, adf_diff$p.value) < 0.05, "Yes", "No")
+) %>%
+  kable(digits = 4, caption = "Augmented Dickey-Fuller (ADF) Stationarity Test")
+```
+
+> **What we see:** Seasonal differencing helps remove the repeating annual cycle and pushes the series toward stationarity—a key requirement for ARIMA-family models.
+
+## 5 Chronological train / test split
+
+We train all models on **1949–1958 (10 years / 120 months)** and test their forecasts on the unseen future **1959–1960 (2 years / 24 months)**.
+
+```{r split}
+train <- window(ap, end = c(1958, 12))
+test  <- window(ap, start = c(1959, 1))
+h     <- length(test)
+
+tibble(
+  Split = c("Training Set", "Test Set (Unseen Future)"),
+  Period = c("Jan 1949 – Dec 1958", "Jan 1959 – Dec 1960"),
+  Months = c(length(train), length(test))
+) %>%
+  kable()
+```
+
+## 6 Comparing three forecasting models
+
+We compare:
+1. **Seasonal Naive (`snaive`):** Predicts each month using the exact value from the same month last year. (Our baseline benchmark.)
+2. **ETS (`ets`):** State-space Exponential Smoothing capturing error, trend, and seasonality.
+3. **SARIMA (`auto.arima`):** Seasonal AutoRegressive Integrated Moving Average selected via AICc on the log scale (`lambda = 0` automatically applies the log transform and back-transforms forecasts).
+
+```{r fit-models}
+fit_snaive <- snaive(train, h = h)
+fit_ets    <- ets(train, lambda = 0)
+fc_ets     <- forecast(fit_ets, h = h)
+fit_arima  <- auto.arima(train, lambda = 0, seasonal = TRUE)
+fc_arima   <- forecast(fit_arima, h = h)
+
+# Check selected model structures
+cat("ETS model selected:   ", fit_ets$method, "\n")
+cat("SARIMA model selected:", as.character(fit_arima), "\n")
+```
+
+```{r accuracy-table}
+acc_tbl <- bind_rows(
+  as_tibble(accuracy(fit_snaive, test)[2, , drop = FALSE]) %>% mutate(Model = "Seasonal Naive (Baseline)"),
+  as_tibble(accuracy(fc_ets, test)[2, , drop = FALSE])     %>% mutate(Model = "ETS (Log Scale)"),
+  as_tibble(accuracy(fc_arima, test)[2, , drop = FALSE])   %>% mutate(Model = "SARIMA / Auto-ARIMA (Log Scale)")
+) %>%
+  select(Model, RMSE, MAE, MAPE) %>%
+  arrange(RMSE)
+
+kable(acc_tbl, digits = 2, caption = "Out-of-Sample Forecast Accuracy on 1959–1960 (Lower = Better)")
+```
+
+> **What we see:** Both **ETS** and **SARIMA** dramatically outperform the **Seasonal Naive** baseline across all three error metrics (**RMSE**, **MAE**, and **MAPE**). On average, the best model predicts monthly passenger counts two years into the future with only a small percentage error.
+
+```{r forecast-plot, fig.height=5.2}
+autoplot(ap) +
+  autolayer(fit_snaive$mean, series = "Seasonal Naive", linewidth = 0.8, linetype = "dotted") +
+  autolayer(fc_ets$mean,     series = "ETS",            linewidth = 0.9) +
+  autolayer(fc_arima$mean,   series = "SARIMA",         linewidth = 0.9) +
+  labs(
+    title = "24-Month Forecast Comparison vs. Actuals (1959–1960)",
+    subtitle = "Models trained only on 1949–1958",
+    x = "Year", y = "Passengers (in thousands)", color = "Model"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+> **What we see:** Visually, **ETS** and **SARIMA** track both the upward trend and the sharp summer peaks of 1959 and 1960 very closely, whereas **Seasonal Naive** lags behind because it ignores the long-term growth trend.
+
+## 7 Residual diagnostics (did we capture all the signal?)
+
+A reliable forecasting model leaves behind **white noise**—residuals with no remaining autocorrelation.
+
+```{r residuals, fig.height=5}
+checkresiduals(fit_arima)
+```
+
+> **What we see:** The residuals fluctuate evenly around zero, their histogram is roughly bell-shaped, and the **ACF plot** shows almost no significant spikes outside the blue dashed bounds. Together with the **Ljung-Box test**, this confirms that the SARIMA model captured the underlying trend and seasonal structure well.
+
+## 8 Key takeaways
+
+1. **Variance matters:** Log-transforming `AirPassengers` stabilized the growing seasonal swings before modeling.
+2. **Respect time order:** Using a strict chronological train/test split (1949–1958 vs. 1959–1960) prevented future data leakage.
+3. **Model comparison:** Benchmarking **Seasonal Naive** against **ETS** and **SARIMA** showed clear, measurable gains in **RMSE, MAE, and MAPE**.
+4. **Diagnostics validate the fit:** Residual ACF and Ljung-Box checks confirmed that very little predictable structure remained in the errors.

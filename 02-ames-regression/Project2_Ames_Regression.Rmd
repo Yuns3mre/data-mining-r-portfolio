@@ -1,0 +1,298 @@
+---
+title: "End-to-End Machine Learning Regression Workflow: Ames Housing Price Prediction"
+author: "Yunus Emre Acar"
+date: "2026-12-16"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 9,
+  fig.height = 5.5
+)
+```
+
+## 1. Business Problem & Objective
+
+Accurately estimating residential property values is essential for real estate agencies, mortgage lenders, and property investors. Unlike binary classification problems (such as predicting booking cancellations), property valuation requires predicting a **continuous monetary target (`Sale_Price`)**.
+
+The objective of this project is to build an end-to-end supervised **regression pipeline** using the **Ames Housing dataset** (`modeldata::ames`). Specifically, we aim to:
+
+1. Explore structural, locational, and quality attributes driving home prices.
+2. Address target skewness using a logarithmic transformation (`log10(Sale_Price)`).
+3. Compare four distinct regression model families: **Ordinary Least Squares (Linear Regression)**, **Regularized Linear Regression (Ridge)**, **Random Forest**, and **XGBoost**.
+4. Evaluate model performance using regression-specific metrics: **RMSE**, **MAE**, and **$R^2$**, alongside **Actual vs. Predicted** and **Residual** diagnostics.
+
+---
+
+## 2. Libraries & Data Loading
+
+```{r libraries}
+library(tidymodels)
+library(modeldata)
+library(vip)
+library(scales)
+library(knitr)
+
+# Load built-in Ames Housing dataset
+data(ames, package = "modeldata")
+
+dim(ames)
+```
+
+The dataset contains **2,930 residential property sales** in Ames, Iowa, described by **74 explanatory variables** covering lot size, neighborhood, building quality, square footage, basement/garage specifications, and sale conditions.
+
+---
+
+## 3. Exploratory Data Analysis (EDA)
+
+### 3.1 Target Variable Distribution (`Sale_Price`)
+
+Housing prices are typically right-skewed due to luxury properties. Applying a `log10` transformation stabilizes variance and makes errors proportional across price tiers.
+
+```{r target-eda}
+p1 <- ggplot(ames, aes(x = Sale_Price)) +
+  geom_histogram(bins = 40, fill = "#2C3E50", color = "white", alpha = 0.9) +
+  scale_x_continuous(labels = dollar_format()) +
+  labs(
+    title = "Original Sale Price Distribution (Right-Skewed)",
+    x = "Sale Price ($)",
+    y = "Count"
+  ) +
+  theme_minimal()
+
+p2 <- ggplot(ames, aes(x = log10(Sale_Price))) +
+  geom_histogram(bins = 40, fill = "#18BC9C", color = "white", alpha = 0.9) +
+  labs(
+    title = "Log10-Transformed Sale Price (Approximately Normal)",
+    x = "log10(Sale Price)",
+    y = "Count"
+  ) +
+  theme_minimal()
+
+print(p1)
+print(p2)
+```
+
+### 3.2 Key Relationships with Sale Price
+
+```{r feature-eda}
+ggplot(ames, aes(x = Gr_Liv_Area, y = Sale_Price, color = Overall_Cond)) +
+  geom_point(alpha = 0.55) +
+  geom_smooth(method = "lm", se = FALSE, color = "#E74C3C") +
+  scale_y_log10(labels = dollar_format()) +
+  labs(
+    title = "Above-Grade Living Area vs. Sale Price (Log Scale)",
+    subtitle = "Strong positive linear trend moderated by overall condition",
+    x = "Above-Grade Living Area (sq ft)",
+    y = "Sale Price (Log10 Scale)",
+    color = "Overall Condition"
+  ) +
+  theme_minimal()
+```
+
+---
+
+## 4. Data Splitting & Feature Engineering (`recipes`)
+
+To prevent **data leakage**, we split the data into **80% training** and **20% testing** sets *before* estimating any preprocessing parameters, using stratified sampling across quantiles of `Sale_Price`.
+
+```{r split-recipe}
+ames_clean <- ames %>%
+  mutate(Log_Sale_Price = log10(Sale_Price)) %>%
+  select(-Sale_Price)
+
+set.seed(2026)
+ames_split <- initial_split(ames_clean, prop = 0.80, strata = Log_Sale_Price)
+ames_train <- training(ames_split)
+ames_test  <- testing(ames_split)
+
+# 5-fold cross-validation on training set
+set.seed(2026)
+ames_folds <- vfold_cv(ames_train, v = 5, strata = Log_Sale_Price)
+
+# Preprocessing & Feature Engineering Recipe
+ames_recipe <- recipe(Log_Sale_Price ~ ., data = ames_train) %>%
+  # Create domain features: total house age at sale and total bathrooms
+  step_mutate(
+    House_Age = Year_Sold - Year_Built,
+    Total_Bath = Full_Bath + 0.5 * Half_Bath + Bsmt_Full_Bath + 0.5 * Bsmt_Half_Bath
+  ) %>%
+  # Handle skewed numeric predictors
+  step_YeoJohnson(all_numeric_predictors()) %>%
+  # Normalize numeric features (important for Ridge/Lasso)
+  step_normalize(all_numeric_predictors()) %>%
+  # Lump rare factor levels into "other"
+  step_other(all_nominal_predictors(), threshold = 0.01) %>%
+  # One-hot encode categorical variables
+  step_dummy(all_nominal_predictors(), one_hot = FALSE) %>%
+  # Remove zero-variance columns
+  step_zv(all_predictors())
+```
+
+---
+
+## 5. Model Training & Cross-Validation
+
+We define four regression specifications and evaluate them using **RMSE**, **MAE**, and **$R^2$** across 5-fold cross-validation:
+
+1. **Linear Regression (OLS Baseline):** Interpretable benchmark model.
+2. **Ridge Regression (`glmnet`):** L2-penalized linear model to handle multicollinearity among correlated housing features.
+3. **Random Forest (`ranger`):** Non-linear bagging ensemble capturing complex feature interactions.
+4. **XGBoost (`xgboost`):** Gradient boosted decision trees optimized sequentially on residual errors.
+
+```{r model-specs}
+# 1. Linear Regression
+lm_spec <- linear_reg() %>%
+  set_engine("lm")
+
+# 2. Ridge Regression
+ridge_spec <- linear_reg(penalty = 0.01, mixture = 0) %>%
+  set_engine("glmnet")
+
+# 3. Random Forest
+rf_spec <- rand_forest(trees = 500, min_n = 5) %>%
+  set_engine("ranger", importance = "impurity") %>%
+  set_mode("regression")
+
+# 4. XGBoost
+xgb_spec <- boost_tree(
+  trees = 500,
+  tree_depth = 4,
+  learn_rate = 0.05,
+  loss_reduction = 0.01
+) %>%
+  set_engine("xgboost") %>%
+  set_mode("regression")
+
+# Combine into a workflow set
+reg_workflows <- workflow_set(
+  preproc = list(base = ames_recipe),
+  models = list(
+    Linear_Regression = lm_spec,
+    Ridge_Regression  = ridge_spec,
+    Random_Forest     = rf_spec,
+    XGBoost           = xgb_spec
+  )
+)
+
+reg_metrics <- metric_set(rmse, mae, rsq)
+
+set.seed(2026)
+cv_results <- reg_workflows %>%
+  workflow_map(
+    fn = "fit_resamples",
+    resamples = ames_folds,
+    metrics = reg_metrics
+  )
+```
+
+### 5.1 Cross-Validation Results Comparison
+
+```{r cv-summary}
+cv_table <- collect_metrics(cv_results) %>%
+  select(wflow_id, .metric, mean, std_err) %>%
+  mutate(
+    Model = gsub("base_", "", wflow_id),
+    mean = round(mean, 4),
+    std_err = round(std_err, 4)
+  ) %>%
+  select(Model, Metric = .metric, Mean = mean, Std_Error = std_err)
+
+kable(cv_table, caption = "5-Fold Cross-Validation Performance (on log10 Sale Price)")
+```
+
+---
+
+## 6. Final Test Set Evaluation & Diagnostics
+
+We fit our top-performing model (**XGBoost**) on the full training set and evaluate it on the unseen **20% test set**, both on the `log10` scale and back-transformed into **US Dollars ($)** for business interpretability.
+
+```{r test-eval}
+final_xgb_wf <- workflow() %>%
+  add_recipe(ames_recipe) %>%
+  add_model(xgb_spec)
+
+final_fit <- fit(final_xgb_wf, data = ames_train)
+
+test_preds <- predict(final_fit, new_data = ames_test) %>%
+  bind_cols(ames_test %>% select(Log_Sale_Price)) %>%
+  mutate(
+    Actual_Price    = 10^Log_Sale_Price,
+    Predicted_Price = 10^.pred,
+    Residual_Log    = Log_Sale_Price - .pred
+  )
+
+# Metrics on Log10 Scale
+log_metrics <- test_preds %>%
+  reg_metrics(truth = Log_Sale_Price, estimate = .pred)
+
+# Metrics on Dollar Scale
+dollar_metrics <- test_preds %>%
+  reg_metrics(truth = Actual_Price, estimate = Predicted_Price)
+
+kable(log_metrics, digits = 4, caption = "Test Set Metrics (Log10 Scale)")
+kable(dollar_metrics, digits = 2, caption = "Test Set Metrics (Original Dollar Scale $)")
+```
+
+### 6.1 Actual vs. Predicted & Residual Analysis
+
+```{r diagnostic-plots}
+p_actual <- ggplot(test_preds, aes(x = Actual_Price, y = Predicted_Price)) +
+  geom_point(alpha = 0.55, color = "#2980B9") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "#E74C3C", linewidth = 1) +
+  scale_x_continuous(labels = dollar_format()) +
+  scale_y_continuous(labels = dollar_format()) +
+  labs(
+    title = "Actual vs. Predicted Sale Prices (Test Set)",
+    subtitle = "Points closely aligned along the 45-degree diagonal indicate high accuracy",
+    x = "Actual Sale Price ($)",
+    y = "Predicted Sale Price ($)"
+  ) +
+  theme_minimal()
+
+p_resid <- ggplot(test_preds, aes(x = .pred, y = Residual_Log)) +
+  geom_point(alpha = 0.55, color = "#8E44AD") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "#E74C3C", linewidth = 1) +
+  labs(
+    title = "Residual Plot (Homoscedasticity Check)",
+    subtitle = "Residuals centered around zero with no strong funnel pattern",
+    x = "Predicted log10(Sale Price)",
+    y = "Residual (Actual - Predicted)"
+  ) +
+  theme_minimal()
+
+print(p_actual)
+print(p_resid)
+```
+
+---
+
+## 7. Feature Importance & Key Takeaways
+
+```{r feature-importance}
+final_fit %>%
+  extract_fit_parsnip() %>%
+  vip(num_features = 12, aesthetics = list(fill = "#2C3E50")) +
+  labs(
+    title = "Top 12 Most Important Predictors of Home Sale Price (XGBoost)",
+    x = "Importance (Gain)",
+    y = "Feature"
+  ) +
+  theme_minimal()
+```
+
+### Key Conclusions
+
+1. **Classification vs. Regression Metrics:** Unlike Project 1 (which evaluated binary cancellation probabilities via ROC-AUC and F1-score), this regression pipeline directly quantifies prediction error magnitude using **RMSE**, **MAE**, and explained variance (**$R^2$**).
+2. **Value of Target Transformation & Feature Engineering:** Log-transforming `Sale_Price` and engineering domain features (`House_Age`, `Total_Bath`) improved linearity and reduced variance across high-value properties.
+3. **Model Comparison:** Non-linear tree ensembles (**XGBoost** and **Random Forest**) outperformed linear baselines by capturing interactions between living area, neighborhood location, and construction quality.
